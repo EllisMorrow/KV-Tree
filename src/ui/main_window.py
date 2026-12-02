@@ -1,3 +1,4 @@
+import logging
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import os
@@ -9,6 +10,9 @@ from src.ui.tray_icon import AppTrayIcon
 from src.logic.path_filter import normalize
 from src.logic.file_monitor import _is_within_folder
 from src.ui.components import BlacklistWindow, DynamicListWindow, ScrollablePane, ToolTip
+from src.utils.app_paths import get_resource_path, get_startup_command, get_user_data_dir
+
+logger = logging.getLogger("kvtree.ui")
 
 try:
     import winreg
@@ -16,7 +20,7 @@ except ImportError:
     winreg = None
 
 class KvTreeAppUI(tk.Tk):
-    VERSION = "1.3.2"
+    VERSION = "1.3.3"
 
     def __init__(self, app_state, task_dispatcher, file_monitor):
         super().__init__()
@@ -56,7 +60,7 @@ class KvTreeAppUI(tk.Tk):
             self.geometry(f"{width}x{height}+{x}+{y}")
         self.minsize(780, 560)
 
-        icon_path = os.path.join(os.path.abspath(os.path.dirname(__file__)), "..", "..", "icon.ico")
+        icon_path = get_resource_path("icon.ico")
         if os.path.exists(icon_path):
             try:
                 self.iconbitmap(default=icon_path)
@@ -87,7 +91,11 @@ class KvTreeAppUI(tk.Tk):
         self.dispatcher.start()
         self.dispatcher.put_task(("initialize",))
         if self.auto_generate.get():
-            self.file_monitor.start()
+            try:
+                self.file_monitor.start()
+            except OSError as error:
+                logger.warning("Initial file monitor start failed: %s", error)
+                self.set_status(f"文件监控启动失败，将自动重试：{error}")
         self.after(1000, self._check_file_monitor)
 
     def _check_file_monitor(self):
@@ -426,7 +434,10 @@ class KvTreeAppUI(tk.Tk):
         self.app_state.update_advanced_options(new_opts)
         
         if startup_changed:
-            self.set_startup(new_opts.get("run_on_startup"))
+            if not self.set_startup(new_opts.get("run_on_startup")):
+                reverted = not new_opts.get("run_on_startup")
+                self.run_on_startup_var.set(reverted)
+                self.app_state.update_advanced_options({"run_on_startup": reverted})
         
         # 检查是否有解析相关选项变化，使用防抖机制避免连续三次点击触发三次重建
         parse_opts_changed = (
@@ -464,13 +475,14 @@ class KvTreeAppUI(tk.Tk):
             self.file_monitor.stop()
             self.dispatcher.stop()
             output_root = self.app_state.get_output_path()
-            data_dir = os.path.abspath("用户数据")
+            data_dir = get_user_data_dir()
             config_path = os.path.join(data_dir, "kv_tree_config.json")
             cache_path = os.path.join(data_dir, "parsing_cache.json")
             
             try:
-                if self.clear_config_var.get() and os.path.exists(config_path):
-                    os.remove(config_path)
+                if self.clear_config_var.get():
+                    if os.path.exists(config_path):
+                        os.remove(config_path)
                     if os.path.exists(cache_path):
                         os.remove(cache_path) # Force wipe cache to clear old absolute paths
                     self.app_state.set_output_path("")
@@ -496,7 +508,7 @@ class KvTreeAppUI(tk.Tk):
 
     def update_output_directory(self):
         path = self.app_state.get_output_path()
-        if not path or path == os.getcwd():
+        if not path:
             self.output_directory.set("未设置导出目录")
             self.output_warning.pack_forget()
             return
@@ -531,14 +543,14 @@ class KvTreeAppUI(tk.Tk):
 
     def open_output_directory(self):
         path = self.app_state.get_output_path()
-        if path and path != os.getcwd() and os.path.isdir(path):
+        if path and os.path.isdir(path):
             self._open_path(path)
         else:
             self.show_error("打开目录", "请先设置有效的导出目录。")
 
     def confirm_delete_exports(self):
         path = self.app_state.get_output_path()
-        if not path or path == os.getcwd():
+        if not path:
             self.show_error("删除导出", "请先设置导出目录。")
             return
         if messagebox.askyesno("确认删除", f"删除以下目录中的 KVTree 导出文件？\n\n{path}", parent=self):
@@ -572,7 +584,7 @@ class KvTreeAppUI(tk.Tk):
         if not path or not self.g_tree.exists(path):
             return
         name = os.path.basename(path)
-        selected = not self.app_state.get_output_selection().get(name, False)
+        selected = not self.app_state.is_output_selected(name)
         self.app_state.set_output_selection(name, selected)
         self.dispatcher.put_task(("regenerate_output", path))
         self.g_tree.set(path, "output", "☑" if selected else "☐")
@@ -623,9 +635,9 @@ class KvTreeAppUI(tk.Tk):
         for path in self.app_state.get_active_outputs().keys():
             all_possible_basenames.add(os.path.basename(path))
             
-        # 2. Add existing '.md' files physically in the output directory
+        # 2. Add existing '.md' files physically in the configured output directory
         out_dir = self.app_state.get_output_path()
-        if os.path.exists(out_dir):
+        if out_dir and os.path.isdir(out_dir):
             try:
                 for file in os.listdir(out_dir):
                     if file.endswith(".md"):
@@ -634,7 +646,12 @@ class KvTreeAppUI(tk.Tk):
                 
         all_possible_basenames.update(self.dispatcher.cache_manager.get_output_names())
 
-        dialog = BlacklistWindow(self, all_possible_basenames, self.app_state.get_blacklist)
+        # Deduplicate case-colliding filenames on Windows before showing the dialog.
+        unique_names = {}
+        for name in sorted(all_possible_basenames):
+            unique_names.setdefault(os.path.normcase(name), name)
+
+        dialog = BlacklistWindow(self, set(unique_names.values()), self.app_state.get_blacklist)
         saved, new_blacklist = dialog.show()
         if saved:
             current = self.app_state.get_blacklist()
@@ -658,6 +675,8 @@ class KvTreeAppUI(tk.Tk):
         if saved_items is not None:
             if saved_items != current_rules:
                 self.app_state.set_rules(saved_items)
+                if hasattr(self, 'trigger_save_cb'):
+                    self.trigger_save_cb()
                 if messagebox.askyesno("更新", "过滤规则已修改，是否立即重建词库？"):
                     self.dispatcher.put_task(("clear_cache",))
 
@@ -676,6 +695,8 @@ class KvTreeAppUI(tk.Tk):
         if saved_items is not None:
             if saved_items != current_keys:
                 self.app_state.set_logseq_exclude_keys(saved_items)
+                if hasattr(self, 'trigger_save_cb'):
+                    self.trigger_save_cb()
                 if messagebox.askyesno("更新", "Logseq 排除属性已修改，是否立即全量重建词库？"):
                     self.dispatcher.put_task(("clear_cache",))
 
@@ -741,6 +762,12 @@ class KvTreeAppUI(tk.Tk):
                 return
             roots = self._output_sources.get(os.path.basename(row), ())
             if not roots:
+                norm_name = os.path.normcase(os.path.basename(row))
+                for src_name, src_roots in self._output_sources.items():
+                    if os.path.normcase(src_name) == norm_name:
+                        roots = src_roots
+                        break
+            if not roots:
                 return
             tip = self._source_tip = tk.Toplevel(self)
             tip.overrideredirect(True)
@@ -787,20 +814,27 @@ class KvTreeAppUI(tk.Tk):
         rows = {}
         active_outputs = self.app_state.get_active_outputs()
         output_selection = self.app_state.get_output_selection()
-        blacklist = self.app_state.get_blacklist()
+        selection_keys = {os.path.normcase(name) for name in output_selection}
         
         for f_path, source_path in sorted(active_outputs.items()):
             basename = os.path.basename(f_path)
-            if basename in blacklist:
+            if self.app_state.is_blacklisted(basename):
                 continue
                 
-            if basename not in output_selection: 
+            if os.path.normcase(basename) not in selection_keys:
                 self.app_state.set_output_selection(basename, False)
+                selection_keys.add(os.path.normcase(basename))
             
-            is_checked = output_selection.get(basename, False)
+            is_checked = self.app_state.is_output_selected(basename)
             check_char = "☑" if is_checked else "☐"
             display_source = source_path if len(source_path) < 50 else "..." + source_path[-47:]
             roots = self._output_sources.get(basename, ())
+            if not roots:
+                norm_name = os.path.normcase(basename)
+                for src_name, src_roots in self._output_sources.items():
+                    if os.path.normcase(src_name) == norm_name:
+                        roots = src_roots
+                        break
             if roots:
                 display_source = os.path.basename(next(iter(roots))) if len(roots) == 1 else f"{len(roots)} 个导入来源"
             elif display_source == "多元":
@@ -815,8 +849,7 @@ class KvTreeAppUI(tk.Tk):
         if not items:
             self.outputs_summary.configure(text="暂无词库 · 在笔记行末添加 #KV树-名称")
             return
-        selected = self.app_state.get_output_selection()
-        checked = sum(bool(selected.get(os.path.basename(item))) for item in items)
+        checked = sum(bool(self.app_state.is_output_selected(os.path.basename(item))) for item in items)
         self.outputs_summary.configure(text=f"{len(items)} 个词库 · 已勾选 {checked} 个导出")
 
     @staticmethod
@@ -842,7 +875,11 @@ class KvTreeAppUI(tk.Tk):
 
     def _restart_monitor_if_auto(self):
         if self.auto_generate.get():
-            self.file_monitor.start()
+            try:
+                self.file_monitor.start()
+            except OSError as error:
+                logger.warning("Failed to restart file monitor: %s", error)
+                self.set_status(f"文件监控启动失败，将自动重试：{error}")
 
     def update_source_list(self):
         self.update_output_directory()
@@ -939,7 +976,11 @@ class KvTreeAppUI(tk.Tk):
             messagebox.showinfo("扫完", f"'{os.path.basename(folder_path)}' 中无.md。")
             return
         if messagebox.askyesno("确认", f"发现 {file_count} 个.md文件，确认添加到源列表？"):
-            self.app_state.update_source_file(folder_path, {"enabled": True, "type": "folder", "files": scanned_files, "mtime": os.path.getmtime(folder_path)})
+            try:
+                folder_mtime = os.path.getmtime(folder_path)
+            except OSError:
+                folder_mtime = 0
+            self.app_state.update_source_file(folder_path, {"enabled": True, "type": "folder", "files": scanned_files, "mtime": folder_mtime})
             self.update_source_list()
             self.dispatcher.put_task(("initialize",))
             self.set_status(f"已添加文件夹: {folder_path}...")
@@ -949,8 +990,10 @@ class KvTreeAppUI(tk.Tk):
     def select_o(self):
         p = filedialog.askdirectory()
         if p: 
-            self.app_state.set_output_path(p)
+            self.app_state.set_output_path(os.path.normpath(p))
             self.update_output_directory()
+            if hasattr(self, 'trigger_save_cb'):
+                self.trigger_save_cb()
             self.dispatcher.put_task(("full_rescan",))
 
     def toggle_mon(self):
@@ -972,17 +1015,25 @@ class KvTreeAppUI(tk.Tk):
             self.dispatcher.put_task(("full_rescan",))
 
     def set_startup(self, enable):
-        if not winreg: return
+        if not winreg:
+            return False
         app_name = "KVTreeApp"
-        app_path = f'"{sys.executable}" "{os.path.abspath(__file__)}"' if 'python' in sys.executable.lower() else f'"{os.path.abspath(sys.executable)}"'
+        app_path = get_startup_command()
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
-                if enable: winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, app_path)
+                if enable:
+                    winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, app_path)
                 else:
-                    try: winreg.DeleteValue(key, app_name)
-                    except FileNotFoundError: pass
-        except Exception: pass
+                    try:
+                        winreg.DeleteValue(key, app_name)
+                    except FileNotFoundError:
+                        pass
+            return True
+        except OSError as error:
+            logger.warning("Failed to update startup registry entry: %s", error)
+            self.show_error("开机启动设置失败", f"无法修改 Windows 开机启动项：{error}")
+            return False
 
     def on_minimize(self, event):
         opts = self.app_state.get_advanced_options()

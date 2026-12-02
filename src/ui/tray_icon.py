@@ -5,12 +5,10 @@ from tkinter import messagebox
 import sys
 import os
 
+from src.utils.app_paths import get_resource_path
+
 def resource_path(relative_path):
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
-    return os.path.join(base_path, relative_path)
+    return get_resource_path(relative_path)
 
 class AppTrayIcon:
     def __init__(self, app_ui, version):

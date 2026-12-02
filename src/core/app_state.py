@@ -1,3 +1,4 @@
+import os
 import threading
 import copy
 from src.logic.path_filter import DEFAULT_EXCLUDED_PATHS, normalize
@@ -38,18 +39,19 @@ class AppState:
         }
         self._folder_scans = {}
         self._output_path = config.get("output_path", "")
-        self._rules = config.get("rules", "")
+        self._rules = self._migrate_rules(config.get("rules", ""))
         self._advanced_options = config.get("advanced_options", {})
-        self._output_selection = config.get("output_selection", {})
-        self._blacklist = set(config.get("blacklist", []))
+        self._output_selection = self._merge_case_selection(config.get("output_selection", {}))
+        self._blacklist = self._merge_case_blacklist(config.get("blacklist", []))
         self._excluded_paths = list(config.get('excluded_paths', DEFAULT_EXCLUDED_PATHS))
-        # 加载用户已有的排除键，并自动补全默认值（用户删除的不会被强制恢复）
+        # 加载用户已有的排除键，并自动补全默认值（用户删除或主动清空的不会被强制恢复）
         loaded_keys = config.get("logseq_exclude_keys", None)
-        if loaded_keys is None or len(loaded_keys) == 0:
+        seen_defaults = config.get("_logseq_seen_defaults", None)
+        if loaded_keys is None or (len(loaded_keys) == 0 and not seen_defaults):
             self._logseq_exclude_keys = list(DEFAULT_LOGSEQ_EXCLUDE_KEYS)
         else:
             # 将用户未曾见过的新默认值自动合并进去
-            user_deleted = set(config.get("_logseq_seen_defaults", []))
+            user_deleted = set(seen_defaults or [])
             merged = list(loaded_keys)
             for default_key in DEFAULT_LOGSEQ_EXCLUDE_KEYS:
                 if default_key not in merged and default_key not in user_deleted:
@@ -58,6 +60,93 @@ class AppState:
         self._window_geometry = config.get("window_geometry", "")
         
         self._active_outputs = {}
+
+    @staticmethod
+    def _merge_case_selection(selection):
+        """Fold case-colliding library selection keys on Windows; keep True if any variant is checked."""
+        merged = {}
+        by_key = {}
+        for name, checked in selection.items():
+            key = os.path.normcase(name)
+            if key in by_key:
+                canonical = by_key[key]
+                merged[canonical] = bool(merged[canonical] or checked)
+            else:
+                by_key[key] = name
+                merged[name] = bool(checked)
+        return merged
+
+    @staticmethod
+    def _merge_case_blacklist(blacklist):
+        merged = {}
+        for name in blacklist:
+            key = os.path.normcase(name)
+            merged.setdefault(key, name)
+        return set(merged.values())
+
+    @staticmethod
+    def _clean_legacy_rule_rows(rule_list):
+        cleaned = []
+        for r in rule_list:
+            if not isinstance(r, dict):
+                continue
+            m = r.get("match", "").strip()
+            repl = r.get("replace", "")
+            if repl == "__KVT_DROP__":
+                repl = ""
+            if not m or m.startswith(";") or (m.startswith("[") and m.endswith("]")):
+                continue
+            if " = " in m:
+                prefix, value = m.split(" = ", 1)
+                if "排除" in prefix or "替换" in prefix:
+                    m = value.strip()
+            if m:
+                cleaned.append({"match": m, "replace": repl})
+        return cleaned
+
+    @staticmethod
+    def _clean_dict_rule_rows(rule_list):
+        """Normalize structured rule entries without stripping valid regexes like [0-9] or ;.*."""
+        cleaned = []
+        for r in rule_list:
+            if not isinstance(r, dict):
+                continue
+            m = r.get("match", "").strip()
+            repl = r.get("replace", "")
+            if repl == "__KVT_DROP__":
+                repl = ""
+            if not m:
+                continue
+            cleaned.append({"match": m, "replace": repl})
+        return cleaned
+
+    @classmethod
+    def _migrate_rules(cls, rules_data):
+        if isinstance(rules_data, str):
+            m_lines = []
+            m_content = []
+            for line in rules_data.split("\n"):
+                line = line.strip()
+                if line:
+                    if r"\(\(" in line or "^" not in line:
+                        m_content.append({"match": line, "replace": ""})
+                    else:
+                        m_lines.append({"match": line, "replace": ""})
+            return {
+                "line_rules": cls._clean_legacy_rule_rows(m_lines),
+                "content_rules": cls._clean_legacy_rule_rows(m_content),
+            }
+        if isinstance(rules_data, list):
+            return {
+                "line_rules": cls._clean_legacy_rule_rows(rules_data),
+                "content_rules": [],
+            }
+        if isinstance(rules_data, dict):
+            return {
+                "line_rules": cls._clean_dict_rule_rows(rules_data.get("line_rules", [])),
+                "content_rules": cls._clean_dict_rule_rows(rules_data.get("content_rules", [])),
+            }
+        return {"line_rules": [], "content_rules": []}
         
     def get_source_files(self):
         with self._lock:
@@ -171,58 +260,13 @@ class AppState:
             
     def get_rules(self):
         with self._lock:
-            rules_data = self._rules
-            
-            # Migration 1: If string rules exist, convert
-            if isinstance(rules_data, str):
-                m_lines = []
-                m_content = []
-                for line in rules_data.split("\n"):
-                    line = line.strip()
-                    if line:
-                        if r"\(\(" in line or "^" not in line:
-                            m_content.append({"match": line, "replace": ""})
-                        else:
-                            m_lines.append({"match": line, "replace": ""})
-                rules_data = {"line_rules": m_lines, "content_rules": m_content}
-                self._rules = rules_data
-                
-            # Migration 2: If it's a list (from earlier iteration), roll it into line_rules
-            elif isinstance(rules_data, list):
-                rules_data = {"line_rules": rules_data, "content_rules": []}
-                self._rules = rules_data
-                
-            # Migration 3: Ensure dict has required keys and clean legacy strings
-            if isinstance(rules_data, dict):
-                def _clean_rules(rule_list):
-                    cleaned = []
-                    for r in rule_list:
-                        m = r.get("match", "").strip()
-                        repl = r.get("replace", "")
-                        if repl == "__KVT_DROP__":
-                            repl = ""
-                            
-                        if not m or m.startswith(";") or (m.startswith("[") and m.endswith("]")):
-                            continue
-                            
-                        # Strip legacy user prefixes like "替换内容_1 = "
-                        if " = " in m:
-                            prefix, value = m.split(" = ", 1)
-                            if "排除" in prefix or "替换" in prefix:
-                                m = value.strip()
-                            
-                        cleaned.append({"match": m, "replace": repl})
-                    return cleaned
-
-                rules_data["line_rules"] = _clean_rules(rules_data.get("line_rules", []))
-                rules_data["content_rules"] = _clean_rules(rules_data.get("content_rules", []))
-                self._rules = rules_data
-                
-            return rules_data
+            if not isinstance(self._rules, dict):
+                self._rules = self._migrate_rules(self._rules)
+            return copy.deepcopy(self._rules)
             
     def set_rules(self, rules_dict):
         with self._lock:
-            self._rules = rules_dict
+            self._rules = self._migrate_rules(rules_dict)
             
     def get_advanced_options(self):
         with self._lock:
@@ -244,21 +288,40 @@ class AppState:
         with self._lock:
             return copy.deepcopy(self._output_selection)
 
-    def set_output_selection(self, basename, is_checked):
+    def is_output_selected(self, basename):
+        target = os.path.normcase(basename)
         with self._lock:
-            self._output_selection[basename] = is_checked
+            for name, checked in self._output_selection.items():
+                if os.path.normcase(name) == target:
+                    return bool(checked)
+            return False
+
+    def set_output_selection(self, basename, is_checked):
+        target = os.path.normcase(basename)
+        with self._lock:
+            for existing in [name for name in self._output_selection if os.path.normcase(name) == target]:
+                del self._output_selection[existing]
+            self._output_selection[basename] = bool(is_checked)
 
     def get_blacklist(self):
         with self._lock:
             return copy.deepcopy(self._blacklist)
+
+    def is_blacklisted(self, basename):
+        target = os.path.normcase(basename)
+        with self._lock:
+            return any(os.path.normcase(name) == target for name in self._blacklist)
             
     def add_to_blacklist(self, basename):
+        target = os.path.normcase(basename)
         with self._lock:
+            self._blacklist = {name for name in self._blacklist if os.path.normcase(name) != target}
             self._blacklist.add(basename)
             
     def remove_from_blacklist(self, basename):
+        target = os.path.normcase(basename)
         with self._lock:
-            self._blacklist.discard(basename)
+            self._blacklist = {name for name in self._blacklist if os.path.normcase(name) != target}
 
     def get_window_geometry(self):
         with self._lock:
@@ -273,16 +336,29 @@ class AppState:
             return copy.deepcopy(self._active_outputs)
             
     def set_active_outputs(self, outputs):
+        merged = {}
+        seen = {}
+        for path, source in outputs.items():
+            key = os.path.normcase(os.path.normpath(path))
+            if key in seen:
+                continue
+            seen[key] = path
+            merged[path] = source
         with self._lock:
-            self._active_outputs = outputs
+            self._active_outputs = merged
             
     def add_active_output(self, path, source):
+        target = os.path.normcase(os.path.normpath(path))
         with self._lock:
+            for existing in [p for p in self._active_outputs if os.path.normcase(os.path.normpath(p)) == target and p != path]:
+                del self._active_outputs[existing]
             self._active_outputs[path] = source
             
     def remove_active_output(self, path):
+        target = os.path.normcase(os.path.normpath(path))
         with self._lock:
-            self._active_outputs.pop(path, None)
+            for existing in [p for p in self._active_outputs if os.path.normcase(os.path.normpath(p)) == target]:
+                del self._active_outputs[existing]
 
     def clear_active_outputs(self):
         with self._lock:

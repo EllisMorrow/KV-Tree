@@ -1,9 +1,12 @@
+import logging
 import os
 import stat
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 from src.logic.path_filter import is_excluded
+
+logger = logging.getLogger("kvtree.monitor")
 
 
 def _normalize_path(path):
@@ -106,6 +109,9 @@ class FileMonitor:
                 info = os.stat(path)
             except (FileNotFoundError, NotADirectoryError):
                 signatures[path] = None
+            except OSError as error:
+                logger.warning("Cannot stat watch target %s: %s", path, error)
+                signatures[path] = None
             else:
                 signatures[path] = (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
         return signatures
@@ -141,17 +147,41 @@ class FileMonitor:
             if not any(_is_within_folder(parent, root) for root in recursive_roots):
                 non_recursive_roots.append(parent)
 
+        scheduled = 0
+        failed = 0
         for watch_path in recursive_roots:
-            self.observer.schedule(self.event_handler, watch_path, recursive=True)
+            try:
+                self.observer.schedule(self.event_handler, watch_path, recursive=True)
+                scheduled += 1
+            except OSError as error:
+                failed += 1
+                signatures[watch_path] = None
+                logger.warning("Failed to watch folder %s: %s", watch_path, error)
         for watch_path in non_recursive_roots:
-            self.observer.schedule(self.event_handler, watch_path, recursive=False)
+            try:
+                self.observer.schedule(self.event_handler, watch_path, recursive=False)
+                scheduled += 1
+            except OSError as error:
+                failed += 1
+                signatures[watch_path] = None
+                logger.warning("Failed to watch parent %s: %s", watch_path, error)
 
-        watch_count = len(recursive_roots) + len(non_recursive_roots)
-        if watch_count:
-            self.observer.start()
-            self.ui_cb['set_status'](f"监控已开启，正在监视 {watch_count} 个位置。")
+        if scheduled:
+            try:
+                self.observer.start()
+            except OSError as error:
+                logger.warning("Failed to start file observer: %s", error)
+                self.observer = None
+                self.ui_cb['set_status'](f"文件监控启动失败：{error}")
+            else:
+                suffix = f"（{failed} 个位置暂时无法监控）" if failed else ""
+                self.ui_cb['set_status'](f"监控已开启，正在监视 {scheduled} 个位置。{suffix}")
         else:
-            self.ui_cb['set_status']("监控开启，但无启用的源可供监视。")
+            self.observer = None
+            if failed:
+                self.ui_cb['set_status'](f"监控开启失败：{failed} 个位置无法访问。")
+            else:
+                self.ui_cb['set_status']("监控开启，但无启用的源可供监视。")
         self._watch_signatures = signatures
 
     def stop(self):
@@ -159,6 +189,6 @@ class FileMonitor:
         self._watch_signatures = None
         if self.observer and self.observer.is_alive():
             self.observer.stop()
-            self.observer.join()
+            self.observer.join(timeout=3.0)
             self.observer = None
             self.ui_cb['set_status']("监控已关闭。")

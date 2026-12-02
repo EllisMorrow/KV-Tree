@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import queue
 import threading
 import os
@@ -8,11 +9,17 @@ import time
 import concurrent.futures
 from pathlib import Path
 from src.logic.ast_parser import AstParser
-from src.logic.cache_manager import PARSER_REVISION
+from src.logic.cache_manager import (
+    PARSER_REVISION,
+    normalize_output_name,
+    normalize_output_path,
+)
 from src.logic.path_filter import is_excluded, normalize, scan_markdown
 from src.logic.file_monitor import _is_within_folder
 from src.logic.logseq_parser import LogseqParser
 from src.utils.file_utils import atomic_write
+
+logger = logging.getLogger("kvtree.dispatcher")
 
 class TaskDispatcher:
     def __init__(self, app_state, cache_manager, ui_callbacks):
@@ -71,6 +78,7 @@ class TaskDispatcher:
                 try:
                     self._process_dirty_batch()
                 except Exception as error:
+                    logger.exception("Batch update error: %s", error)
                     print(f"Batch update error: {error}")
                     self.ui_cb['set_status']("本批更新失败，监控仍在运行。可执行全量重建。")
             try:
@@ -105,6 +113,7 @@ class TaskDispatcher:
                     self._execute_clear_cache()
                 
             except Exception as e:
+                logger.exception("Worker thread error: %s", e)
                 print(f"Worker thread error: {e}")
             finally:
                 self.task_queue.task_done()
@@ -152,6 +161,9 @@ class TaskDispatcher:
         rules, adv_opts, output_path_base, logseq_exclude_keys, settings_key = self._parse_settings()
         
         enabled_scope = self._get_enabled_event_paths(unique_paths)
+        folder_roots = [(source, normalize(source))
+                        for source, kind in self.state.get_enabled_source_roots()
+                        if kind == "folder"]
         failed = 0
         
         for path in unique_paths:
@@ -166,12 +178,24 @@ class TaskDispatcher:
             if new is None:
                 failed += 1
                 continue
+            # Ensure folder membership stays in sync even if the watcher saw a
+            # transient lock when calling os.path.getmtime() on creation.
+            if folder_roots:
+                owners = [source for source, root in folder_roots if _is_within_folder(path, root)]
+                if owners:
+                    entry = self.cache_manager.get_entry(path)
+                    self.state.update_folder_members(owners, path, None if is_deleted else (entry.get("mtime") if entry else None))
             dirty_outputs.update(old.keys())
             dirty_outputs.update(new.keys())
-            changed_sources.update(old.keys() ^ new.keys())
+            old_names = {normalize_output_name(p) for p in old}
+            new_names = {normalize_output_name(p) for p in new}
+            for p in old.keys() | new.keys():
+                if normalize_output_name(p) in (old_names ^ new_names):
+                    changed_sources.add(self._resolve_output_path(p))
             
         dirty_outputs.update(self._failed_exports)
-        export_errors = [error for path in dirty_outputs
+        unique_dirty_outputs = self._dedupe_output_paths(dirty_outputs)
+        export_errors = [error for path in unique_dirty_outputs
                          if (error := self._update_single_output_file(path))]
         cache_error = self._save_cache() if unique_paths or self._export_state_needs_save else ""
         if changed_sources:
@@ -222,6 +246,8 @@ class TaskDispatcher:
         
         # 1. Quick initial sync and filter
         for i, file_path in enumerate(all_source_files):
+            if not self.running:
+                return
             if i % 100 == 0:
                 self.ui_cb['set_status'](f"对比文件时间戳 ({i}/{total_files})...")
                 self.ui_cb['update_progress'](val=(i/total_files*50) if total_files > 0 else 0)
@@ -233,6 +259,7 @@ class TaskDispatcher:
                 continue
             except OSError as error:
                 failed_sources.add(file_path)
+                logger.warning("Cannot read source timestamp %s: %s", file_path, error)
                 print(f"Cannot read source timestamp {file_path}: {error}")
                 continue
             
@@ -243,7 +270,7 @@ class TaskDispatcher:
                 files_to_update[file_path] = current_mtime
                 
         # 2. Parallel Processing
-        if files_to_update:
+        if files_to_update and self.running:
             total_updates = len(files_to_update)
             self.ui_cb['set_status'](f"启用多核并发引擎解析 {total_updates} 个变动文件...")
             
@@ -258,6 +285,10 @@ class TaskDispatcher:
                 }
                 
                 for future in concurrent.futures.as_completed(tasks):
+                    if not self.running:
+                        for pending in tasks:
+                            pending.cancel()
+                        return
                     path = tasks[future]
                     try:
                         new_data = future.result()
@@ -269,6 +300,7 @@ class TaskDispatcher:
                         dirty_outputs.update(new_data.keys())
                     except Exception as exc:
                         failed_sources.add(path)
+                        logger.warning("Error parsing %s: %s", path, exc)
                         print(f'{path} generated an exception: {exc}')
                     
                     completed += 1
@@ -276,6 +308,8 @@ class TaskDispatcher:
                         self.ui_cb['set_status'](f"深度多核解析中 ({completed}/{total_updates})...")
                         self.ui_cb['update_progress'](val=50 + (completed/total_updates*40))
         
+        if not self.running:
+            return
         self.ui_cb['set_status']("正在清理失效缓存...")
         for file_path in cached_paths:
             if file_path not in all_source_files or file_path in missing_sources:
@@ -283,15 +317,30 @@ class TaskDispatcher:
                 self.cache_manager.remove_entry(file_path)
                 dirty_outputs.update(old.keys())
 
-        policy_names = self.state.get_blacklist().union(reconcile_names)
+        current_out = self.state.get_output_path()
+        can_export = bool(current_out)
+        reconcile_keys = {normalize_output_name(name) for name in reconcile_names}
         known_outputs = self.cache_manager.get_output_paths()
-        if policy_names:
-            dirty_outputs.update(path for path in known_outputs if os.path.basename(path) in policy_names)
+        for path in known_outputs:
+            basename = os.path.basename(path)
+            if normalize_output_name(basename) in reconcile_keys or self._is_blacklisted(basename):
+                dirty_outputs.add(path)
+                continue
+            # Reconcile selection changes saved shortly before a prior exit so
+            # unchecked exports cannot linger on disk across restarts.
+            if can_export and self._is_output_path_within_root(path, current_out):
+                should_exist = self._is_selected(basename)
+                if should_exist != os.path.exists(path):
+                    dirty_outputs.add(path)
+
         dirty_outputs.update(self._failed_exports)
+        unique_dirty_outputs = self._dedupe_output_paths(dirty_outputs)
         export_errors = []
-        if dirty_outputs:
-            total_outputs = len(dirty_outputs)
-            for i, out_path in enumerate(dirty_outputs):
+        if unique_dirty_outputs:
+            total_outputs = len(unique_dirty_outputs)
+            for i, out_path in enumerate(unique_dirty_outputs):
+                if not self.running:
+                    return
                 self.ui_cb['set_status'](f"更新输出({i+1}/{total_outputs}): {os.path.basename(out_path)}")
                 self.ui_cb['update_progress'](val=(i+1)/total_outputs*100)
                 error = self._update_single_output_file(out_path)
@@ -299,10 +348,9 @@ class TaskDispatcher:
                     export_errors.append(error)
         
         outputs_map = {}
-        current_out = self.state.get_output_path()
         virtual_prefix = "<仅缓存,未设输出目录>"
         for path in known_outputs:
-            if not current_out or current_out == os.getcwd():
+            if not can_export:
                 outputs_map[os.path.join(virtual_prefix, os.path.basename(path))] = "多元"
             elif self._is_output_path_within_root(path, current_out):
                 outputs_map[path] = "多元"
@@ -389,6 +437,35 @@ class TaskDispatcher:
             self.cache_manager.update_entry(path, mtime, new, settings_key)
         return old, new
 
+    def _is_selected(self, basename):
+        if hasattr(self.state, "is_output_selected"):
+            return self.state.is_output_selected(basename)
+        target = normalize_output_name(basename)
+        return any(
+            bool(checked) for name, checked in self.state.get_output_selection().items()
+            if normalize_output_name(name) == target
+        )
+
+    def _is_blacklisted(self, basename):
+        if hasattr(self.state, "is_blacklisted"):
+            return self.state.is_blacklisted(basename)
+        target = normalize_output_name(basename)
+        return any(normalize_output_name(name) == target for name in self.state.get_blacklist())
+
+    def _resolve_output_path(self, output_path):
+        if hasattr(self.cache_manager, "resolve_output_path"):
+            return self.cache_manager.resolve_output_path(output_path)
+        return output_path
+
+    def _dedupe_output_paths(self, paths):
+        by_key = {}
+        for path in paths:
+            resolved = self._resolve_output_path(path)
+            key = normalize_output_path(resolved)
+            if key not in by_key or resolved < by_key[key]:
+                by_key[key] = resolved
+        return list(by_key.values())
+
     @staticmethod
     def _parse_single_file_stateless(file_path: str, rules: list, adv_opts: dict, output_path_base: str, logseq_exclude_keys: set) -> dict:
         """
@@ -398,25 +475,44 @@ class TaskDispatcher:
         successful cache instead of confusing a failure with a valid empty result.
         """
         outputs = {}
-        with open(file_path, "r", encoding="utf-8") as f: content = f.read()
+        by_key = {}
+        # Use utf-8-sig so Windows UTF-8 files with BOM do not corrupt the first line.
+        with open(file_path, "r", encoding="utf-8-sig") as f:
+            content = f.read()
         # Instantiate fresh parsers to avoid thread state corruption
         parser = AstParser()
         res, _ = parser.parse(content, rules=rules)
 
-        for lib, entries in res.items(): outputs[os.path.join(output_path_base, lib)] = "\n".join(entries)
+        for lib, entries in res.items():
+            out_path = os.path.join(output_path_base, lib)
+            key = normalize_output_path(out_path)
+            if key in by_key:
+                canonical_path = by_key[key]
+                merged = list(dict.fromkeys(outputs[canonical_path].splitlines() + list(entries)))
+                outputs[canonical_path] = "\n".join(merged)
+            else:
+                by_key[key] = out_path
+                outputs[out_path] = "\n".join(entries)
 
         if adv_opts.get("logseq_scan_keys") or adv_opts.get("logseq_scan_values") or adv_opts.get("logseq_scan_pure_values"):
-            logseq_parser = LogseqParser(
-                scan_keys=adv_opts.get("logseq_scan_keys", False),
-                scan_values=adv_opts.get("logseq_scan_values", False),
-                scan_pure_values=adv_opts.get("logseq_scan_pure_values", False),
-                exclude_keys=logseq_exclude_keys
-            )
-            logseq_res = logseq_parser.parse_file_content(content)
-            if logseq_res:
-                out_path = os.path.join(output_path_base, "Logseq属性键值.md")
-                existing = set(outputs.get(out_path, "").splitlines()); existing.update(logseq_res)
-                outputs[out_path] = "\n".join(sorted(list(existing)))
+            logseq_out_path = os.path.join(output_path_base, "Logseq属性键值.md")
+            # Avoid self-feeding loop when the export directory is placed inside a source folder:
+            # do not re-extract Logseq properties from KVTree's own generated Logseq export file.
+            is_self_logseq_export = bool(output_path_base) and normalize(file_path) == normalize(logseq_out_path)
+            if not is_self_logseq_export:
+                logseq_parser = LogseqParser(
+                    scan_keys=adv_opts.get("logseq_scan_keys", False),
+                    scan_values=adv_opts.get("logseq_scan_values", False),
+                    scan_pure_values=adv_opts.get("logseq_scan_pure_values", False),
+                    exclude_keys=logseq_exclude_keys
+                )
+                logseq_res = logseq_parser.parse_file_content(content)
+                if logseq_res:
+                    key = normalize_output_path(logseq_out_path)
+                    canonical_path = by_key.setdefault(key, logseq_out_path)
+                    existing = set(outputs.get(canonical_path, "").splitlines())
+                    existing.update(logseq_res)
+                    outputs[canonical_path] = "\n".join(sorted(list(existing)))
         return outputs
 
     @staticmethod
@@ -432,36 +528,61 @@ class TaskDispatcher:
             return False
 
     def _update_single_output_file(self, output_path):
+        output_path = self._resolve_output_path(output_path)
+        target_key = normalize_output_path(output_path)
         try:
             self._write_output(output_path)
         except OSError as error:
             message = f"导出 {os.path.basename(output_path)} 失败：{error.strerror or error}"
-            if output_path not in self._failed_exports:
+            logger.warning("%s (%s)", message, output_path)
+            if not any(normalize_output_path(p) == target_key for p in self._failed_exports):
                 self._export_state_needs_save = True
                 self._failed_exports.add(output_path)
             return message
-        if output_path in self._failed_exports:
+        stale_failed = [p for p in self._failed_exports if normalize_output_path(p) == target_key]
+        if stale_failed:
             self._export_state_needs_save = True
-            self._failed_exports.remove(output_path)
+            for p in stale_failed:
+                self._failed_exports.discard(p)
         return None
 
     def _write_output(self, output_path):
+        """
+        Synchronize a managed library export file inside the configured output directory.
+
+        Design note (intentional behavior, NOT a defect):
+        KVTree treats any `.md` file inside the configured output directory whose filename
+        matches a generated library (`#KV树-<name>.md` or `Logseq属性键值.md`) as a managed
+        export target: checked libraries overwrite that file to update terms, while unchecked,
+        blacklisted, or sourceless libraries remove it to clean up unused exports.
+        When the output directory overlaps a note source folder, the UI explicitly warns the
+        user about this overlap.
+        """
+        output_path = self._resolve_output_path(output_path)
+        basename = os.path.basename(output_path)
+        preview_path = os.path.join("<仅缓存,未设输出目录>", basename)
+        base_dest = self.state.get_output_path()
+        can_export = bool(base_dest)
+        if not can_export:
+            has_content = bool(self.cache_manager.get_output_contents(output_path))
+            if not has_content and hasattr(self.cache_manager, "get_output_sources"):
+                has_content = bool(self.cache_manager.get_output_sources(basename))
+            if has_content:
+                self.state.add_active_output(preview_path, "多元")
+            else:
+                self.state.remove_active_output(output_path)
+                self.state.remove_active_output(preview_path)
+            return
+
         all_lines = {
             line for content in self.cache_manager.get_output_contents(output_path)
             for line in content.splitlines()
         }
-        basename = os.path.basename(output_path)
-        preview_path = os.path.join("<仅缓存,未设输出目录>", basename)
-        base_dest = self.state.get_output_path()
-        can_export = base_dest and base_dest != os.getcwd()
         if not all_lines:
             self.state.remove_active_output(output_path)
             self.state.remove_active_output(preview_path)
-            if can_export and self._is_output_path_within_root(output_path, base_dest):
+            if self._is_output_path_within_root(output_path, base_dest):
                 self._remove_output_file(output_path)
-            return
-        if not can_export:
-            self.state.add_active_output(preview_path, "多元")
             return
 
         # Cached paths can outlive a change to the configured output directory.
@@ -469,8 +590,8 @@ class TaskDispatcher:
             return
 
         self.state.add_active_output(output_path, "多元")
-        selected = self.state.get_output_selection().get(basename, False)
-        if selected and basename not in self.state.get_blacklist():
+        selected = self._is_selected(basename)
+        if selected and not self._is_blacklisted(basename):
             content = "\n".join(sorted(all_lines))
             try:
                 with open(output_path, encoding="utf-8") as existing:
@@ -484,7 +605,7 @@ class TaskDispatcher:
 
     def delete_active_exports(self, output_root=None):
         root = self.state.get_output_path() if output_root is None else output_root
-        if not root or root == os.getcwd():
+        if not root:
             return 0, []
         removed, errors = 0, []
         for path in self.state.get_active_outputs():
@@ -499,6 +620,8 @@ class TaskDispatcher:
 
     @staticmethod
     def _remove_output_file(path):
+        # Intentionally removes the matching managed export file inside the validated
+        # output directory to clean up unchecked, blacklisted, or obsolete libraries.
         try:
             if not stat.S_ISREG(os.stat(path).st_mode):
                 raise OSError("输出位置不是普通文件")
