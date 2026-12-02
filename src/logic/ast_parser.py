@@ -10,7 +10,7 @@ def _safe_library_filename(library_name: str):
     library_name = library_name.strip()
     if not library_name or ".." in library_name:
         return None
-    if any(char in library_name for char in '/\\<>:"|?*\0'):
+    if any(ord(char) < 32 or char in '/\\<>:"|?*\0' for char in library_name):
         return None
     return f"#KV树-{library_name}.md"
 
@@ -38,7 +38,7 @@ class Node:
 
     def _parse_content(self):
         """从原始行中解析出标签和纯内容。"""
-        tag_pattern = re.compile(r'#KV树-(?P<lib>[^-`]+)(?:-(?P<mode>父与子|不包含父))?$')
+        tag_pattern = re.compile(r'#KV树-(?P<lib>[^`#\r\n]+?)(?:-(?P<mode>父与子|不包含父))?$')
         line = self.raw_line.rstrip()
         ticks = list(_BACKTICK_RUN.finditer(line))
         spans = []
@@ -97,6 +97,17 @@ class AstParser:
         fence = None
 
         for line in lines:
+            marker = re.match(r'^\s*(?:-\s+)?(?P<run>`{3,}|~{3,})(?P<tail>.*)$', line)
+            if fence is not None:
+                if (marker and marker['run'][0] == fence[0]
+                        and len(marker['run']) >= fence[1]
+                        and not marker['tail'].strip()):
+                    fence = None
+                continue
+            if marker and not (marker['run'][0] == '`' and '`' in marker['tail']):
+                fence = (marker['run'][0], len(marker['run']))
+                continue
+
             if not line.strip():
                 continue # 暂时忽略空行，后续可以作为节点处理
 
@@ -106,17 +117,7 @@ class AstParser:
                 ancestors.pop()
             parent_node = ancestors[-1]
 
-            marker = re.match(r'^\s*(?:-\s+)?(?P<run>`{3,}|~{3,})(?P<tail>.*)$', line)
-            code = fence is not None
-            if fence is not None:
-                if (marker and marker['run'][0] == fence[0]
-                        and len(marker['run']) >= fence[1]
-                        and not marker['tail'].strip()):
-                    fence = None
-            elif marker and not (marker['run'][0] == '`' and '`' in marker['tail']):
-                fence = (marker['run'][0], len(marker['run']))
-                code = True
-            new_node = Node(line, indent, parent=parent_node, code=code)
+            new_node = Node(line, indent, parent=parent_node)
             parent_node.add_child(new_node)
             
             ancestors.append(new_node)
@@ -238,6 +239,4 @@ class AstParser:
 
             processed_nodes.add(node)
             self._append_word_entry(kv_trees[lib], node)
-
-            if not node.tag:
-                self._render_block_children(node, lib, kv_trees, processed_nodes)
+            self._render_block_children(node, lib, kv_trees, processed_nodes)

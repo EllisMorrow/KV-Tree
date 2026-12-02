@@ -15,11 +15,12 @@ class LogseqParser:
         self.scan_keys = scan_keys
         self.scan_values = scan_values
         self.scan_pure_values = scan_pure_values
-        self.exclude_keys = set(exclude_keys) if exclude_keys else set()
+        self.exclude_keys = {key.lower() for key in exclude_keys} if exclude_keys else set()
         # 匹配 "key::" 格式，支持前面带 "- " 缩进
         self.key_pattern = re.compile(r'^\s*(?:-\s*)?([^\s:]+)::')
         # 匹配 "[[value]]" 格式
         self.value_pattern = re.compile(r'\[\[(.*?)\]\]')
+        self._fence_pattern = re.compile(r'^\s*(?:-\s+)?(?P<run>`{3,}|~{3,})(?P<tail>.*)$')
 
     def parse_file_content(self, content: str) -> list[str]:
         """
@@ -32,8 +33,20 @@ class LogseqParser:
 
         entries = set()
         lines = content.splitlines()
+        fence = None
 
         for line in lines:
+            marker = self._fence_pattern.match(line)
+            if fence is not None:
+                if (marker and marker['run'][0] == fence[0]
+                        and len(marker['run']) >= fence[1]
+                        and not marker['tail'].strip()):
+                    fence = None
+                continue
+            if marker and not (marker['run'][0] == '`' and '`' in marker['tail']):
+                fence = (marker['run'][0], len(marker['run']))
+                continue
+
             # 现在我们需要扫描整个文件，而不是仅仅扫描头部。
             # 因此，我们将移除原来用于在遇到非属性行时中断扫描的逻辑。
             
@@ -44,14 +57,14 @@ class LogseqParser:
                 # 如果当前行不是属性行，则跳过，继续检查下一行。
                 continue
 
-            # 检查当前行是否包含任何黑名单里的键（支持精确匹配和前缀匹配）
+            # 检查当前行是否包含任何黑名单里的键（支持精确匹配和前缀匹配，不区分大小写）
             skip_line = False
             key_match = self.key_pattern.match(line)
             if not key_match:
                 # :: 前没有有效键名（空格或空），跳过这种畸形行
                 continue
             
-            line_key = key_match.group(1)
+            line_key = key_match.group(1).lower()
             for ex in self.exclude_keys:
                 if ex.endswith('*'):
                     # 前缀匹配模式：card-* 匹配所有以 card- 开头的键

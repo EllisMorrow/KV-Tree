@@ -24,7 +24,7 @@ class ConfigManager:
         self.config = {
             "source_files": {},
             "excluded_paths": list(DEFAULT_EXCLUDED_PATHS),
-            "output_path": os.getcwd(),
+            "output_path": "",
             "rules": DEFAULT_RULES,
             "advanced_options": {
                 "theme": "light",
@@ -107,7 +107,7 @@ class ConfigManager:
         config_to_save = {
             "source_files": app_data.get("source_files", {}),
             "excluded_paths": app_data.get('excluded_paths', list(DEFAULT_EXCLUDED_PATHS)),
-            "output_path": app_data.get("output_path", os.getcwd()),
+            "output_path": app_data.get("output_path", ""),
             "rules": app_data.get("rules", DEFAULT_RULES),
             "advanced_options": app_data.get("advanced_options", {}),
             "output_selection": app_data.get("output_selection", {}),

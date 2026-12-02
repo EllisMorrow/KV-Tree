@@ -1,14 +1,29 @@
 import os
+import stat
 
 
 DEFAULT_EXCLUDED_PATHS = ['.stversions', '.tine-trash', '.trash', '.recycle', 'bak', '.stfolder', '.obsidian']
 
+_LINK_REPARSE_TAGS = tuple(
+    tag for tag in (
+        getattr(stat, 'IO_REPARSE_TAG_SYMLINK', None),
+        getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None),
+    ) if tag is not None
+)
+
 
 def _is_link(path):
-    # Junctions are reparse points on Windows, including Python 3.10.
+    # Only skip actual symlinks and NTFS junctions/mount points. Checking the
+    # generic FILE_ATTRIBUTE_REPARSE_POINT (0x400) bit falsely excludes Windows
+    # cloud-sync folders (e.g. OneDrive Files On-Demand, iCloud Drive).
     try:
+        if os.path.islink(path):
+            return True
         info = os.lstat(path)
-        return os.path.islink(path) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
+        reparse_tag = getattr(info, 'st_reparse_tag', 0)
+        if reparse_tag:
+            return reparse_tag in _LINK_REPARSE_TAGS
+        return False
     except OSError:
         return True
 
@@ -42,6 +57,14 @@ def is_excluded(path, rules):
 def scan_markdown(root, rules):
     files, errors = {}, []
     if is_excluded(root, rules):
+        return files, errors
+    try:
+        root_stat = os.stat(root)
+    except OSError as error:
+        errors.append(error)
+        return files, errors
+    if not stat.S_ISDIR(root_stat.st_mode):
+        errors.append(NotADirectoryError(root))
         return files, errors
     for directory, children, names in os.walk(root, onerror=errors.append, followlinks=False):
         children[:] = [name for name in children

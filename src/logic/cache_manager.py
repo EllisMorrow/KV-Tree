@@ -7,7 +7,7 @@ import threading
 
 from src.utils.file_utils import atomic_write_json
 
-PARSER_REVISION = 4
+PARSER_REVISION = 5
 _PENDING_EXPORTS_KEY = "<pending_exports>"
 
 
@@ -16,11 +16,22 @@ def _normalize_source_path(file_path):
     return os.path.normcase(os.path.realpath(os.path.abspath(file_path)))
 
 
+def normalize_output_path(output_path):
+    """Canonical key for an output file path (case-folded on Windows)."""
+    return os.path.normcase(os.path.normpath(output_path))
+
+
+def normalize_output_name(name):
+    """Canonical key for a library filename (case-folded on Windows)."""
+    return os.path.normcase(os.path.basename(name))
+
+
 class CacheManager:
     def __init__(self, cache_file_path):
         self.cache_file = cache_file_path
         self.cache_data = {}
         self._pending_exports = set()
+        # {norm_name: {norm_output_path: {source: [(raw_output_path, content), ...]}}}
         self._by_output_name = {}
         self._by_directory = {}
         self.lock = threading.Lock() # 线程锁，确保多线程写入安全
@@ -82,45 +93,95 @@ class CacheManager:
             self._by_directory.setdefault(parent, set()).add(path)
 
     def get_paths_below(self, directory):
+        normalized = _normalize_source_path(directory)
         with self.lock:
-            return self._by_directory.get(directory, set()).copy()
+            return self._by_directory.get(normalized, set()).copy()
 
     def _index_outputs(self, source, outputs):
         for output, content in outputs.items():
-            if content:
-                self._by_output_name.setdefault(os.path.basename(output), {}).setdefault(output, {})[source] = content
+            if not content:
+                continue
+            name_key = normalize_output_name(output)
+            out_key = normalize_output_path(output)
+            contributors = self._by_output_name.setdefault(name_key, {}).setdefault(out_key, {})
+            contributors.setdefault(source, []).append((output, content))
 
     def _remove_indexed_outputs(self, source):
         entry = self.cache_data.get(source, {})
         for output, content in entry.get("outputs", {}).items():
             if not content:
                 continue
-            name = os.path.basename(output)
-            paths = self._by_output_name[name]
-            contributors = paths[output]
+            name_key = normalize_output_name(output)
+            out_key = normalize_output_path(output)
+            paths = self._by_output_name.get(name_key)
+            if not paths:
+                continue
+            contributors = paths.get(out_key)
+            if not contributors or source not in contributors:
+                continue
             del contributors[source]
             if not contributors:
-                del paths[output]
+                del paths[out_key]
             if not paths:
-                del self._by_output_name[name]
+                del self._by_output_name[name_key]
+
+    @staticmethod
+    def _representative_path(contributors):
+        """Pick a deterministic display/disk path among case-colliding variants."""
+        return min(
+            raw_path
+            for items in contributors.values()
+            for raw_path, _ in items
+        )
 
     def get_output_names(self):
         with self.lock:
-            return set(self._by_output_name)
+            names = set()
+            for paths in self._by_output_name.values():
+                if not paths:
+                    continue
+                rep = min(self._representative_path(contributors) for contributors in paths.values())
+                names.add(os.path.basename(rep))
+            return names
 
     def get_output_paths(self):
         with self.lock:
-            return {path for paths in self._by_output_name.values() for path in paths}
+            return {
+                self._representative_path(contributors)
+                for paths in self._by_output_name.values()
+                for contributors in paths.values()
+            }
 
     def get_output_sources(self, name):
         with self.lock:
-            return {source for contributors in self._by_output_name.get(name, {}).values()
-                    for source in contributors}
+            name_key = normalize_output_name(name)
+            return {
+                source
+                for contributors in self._by_output_name.get(name_key, {}).values()
+                for source in contributors
+            }
+
+    def resolve_output_path(self, output):
+        """Return the canonical representative path for an output, if indexed."""
+        with self.lock:
+            name_key = normalize_output_name(output)
+            out_key = normalize_output_path(output)
+            contributors = self._by_output_name.get(name_key, {}).get(out_key)
+            if not contributors:
+                return output
+            return self._representative_path(contributors)
 
     def get_output_contents(self, output):
         with self.lock:
-            paths = self._by_output_name.get(os.path.basename(output), {})
-            return tuple(paths.get(output, {}).values())
+            name_key = normalize_output_name(output)
+            out_key = normalize_output_path(output)
+            paths = self._by_output_name.get(name_key, {})
+            contributors = paths.get(out_key, {})
+            return tuple(
+                content
+                for items in contributors.values()
+                for _, content in items
+            )
 
     def save_cache(self, pending_exports=None):
         """Persist source records and outstanding exports in one atomic write."""
